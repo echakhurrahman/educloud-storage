@@ -7,6 +7,7 @@
   const ACCEPTED = new Set((CONFIG.allowedExtensions || ['pdf', 'docx', 'xlsx', 'jpg', 'jpeg']).map((ext) => String(ext).toLowerCase()));
   const INITIAL_BUCKETS = Array.isArray(CONFIG.defaultBuckets) ? CONFIG.defaultBuckets : [];
   const MAX_FILE_SIZE = CONFIG.maxFileSizeBytes || 100 * 1024 * 1024;
+  const BUCKET_META_FILE = '.bucket-meta.json';
   const FOLDER_MARKER = '.keep';
   const EXTRA_BUCKETS_KEY = 'bucket-storage-extra-buckets';
 
