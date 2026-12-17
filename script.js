@@ -8,7 +8,7 @@
   const INITIAL_BUCKETS = Array.isArray(CONFIG.defaultBuckets) ? CONFIG.defaultBuckets : [];
   const MAX_FILE_SIZE = CONFIG.maxFileSizeBytes || 100 * 1024 * 1024;
   const FOLDER_MARKER = '.keep';
-  const BUCKET_META_FILE = '.bucket-meta.json';
+  const EXTRA_BUCKETS_KEY = 'bucket-storage-extra-buckets';
 
   const el = (id) => document.getElementById(id);
   const ui = {
@@ -34,10 +34,23 @@
     ? window.supabase.createClient(CONFIG.supabaseUrl, CONFIG.supabaseKey)
     : null;
 
-  let buckets = [];
+  let buckets = INITIAL_BUCKETS.map((item, index) => ({ id: item.name, name: item.name, public: true, createdAt: Date.now() + index }));
   let entries = [];
-  let activeBucket = null;
+  let activeBucket = INITIAL_BUCKETS[0]?.name || null;
   let currentFolder = null;
+
+  function readExtraBuckets() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(EXTRA_BUCKETS_KEY) || '[]');
+      return Array.isArray(saved) ? saved.filter((name) => typeof name === 'string') : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveExtraBuckets(names) {
+    localStorage.setItem(EXTRA_BUCKETS_KEY, JSON.stringify(names));
+  }
 
   function currentBucket() {
     return buckets.find((bucket) => bucket.id === activeBucket) || null;
@@ -142,109 +155,86 @@
     return collected;
   }
 
-  async function readBucketMeta(bucketName) {
-    const { data, error } = await sb.storage.from(bucketName).download(BUCKET_META_FILE);
-    if (error || !data) return { createdAt: Date.now() };
-    try {
-      return JSON.parse(await data.text());
-    } catch {
-      return { createdAt: Date.now() };
-    }
-  }
-
-  async function writeBucketMeta(bucketName, meta) {
-    const blob = new Blob([JSON.stringify(meta)], { type: 'application/json' });
-    await sb.storage.from(bucketName).upload(BUCKET_META_FILE, blob, { upsert: true });
-  }
-
   async function refreshData() {
     if (!sb) throw new Error('Supabase belum terkonfigurasi dengan lengkap.');
-    const { data: remoteBuckets, error } = await sb.storage.listBuckets();
-    if (error) throw error;
-
-    const loadedBuckets = [];
+    const defaultNames = new Set(INITIAL_BUCKETS.map((item) => item.name));
+    const extraNames = readExtraBuckets().filter((name) => !defaultNames.has(name));
+    const loadedBuckets = [
+      ...INITIAL_BUCKETS.map((item, index) => ({ id: item.name, name: item.name, public: true, createdAt: Date.now() + index })),
+      ...extraNames.map((name, index) => ({ id: name, name, public: true, createdAt: Date.now() + INITIAL_BUCKETS.length + index }))
+    ];
     const loadedEntries = [];
 
-    for (const remoteBucket of remoteBuckets || []) {
-      const meta = await readBucketMeta(remoteBucket.name);
-      loadedBuckets.push({
-        id: remoteBucket.name,
-        name: remoteBucket.name,
-        public: remoteBucket.public,
-        createdAt: meta.createdAt || new Date(remoteBucket.created_at || Date.now()).getTime()
-      });
+    buckets = loadedBuckets.sort((a, b) => a.createdAt - b.createdAt);
+    if (!buckets.some((bucket) => bucket.id === activeBucket)) activeBucket = buckets[0]?.id ?? null;
+    for (const bucket of buckets) {
+      try {
+        const items = await listAllObjectsRecursive(bucket.name, '');
+        const folderMap = new Map();
+        for (const item of items) {
+          const parts = item.path.split('/');
+          let parentId = null;
 
-      const items = await listAllObjectsRecursive(remoteBucket.name, '');
-      const folderMap = new Map();
-
-      for (const item of items) {
-        const parts = item.path.split('/');
-        let parentId = null;
-
-        for (let i = 0; i < parts.length - 1; i++) {
-          const folderName = parts[i];
-          const folderKey = `${remoteBucket.name}::${parentId || 'root'}::${folderName}`;
-          let folderNode = folderMap.get(folderKey);
-          if (!folderNode) {
-            folderNode = {
-              id: folderKey,
-              bucketId: remoteBucket.name,
-              parentId,
-              type: 'folder',
-              name: folderName,
-              createdAt: Date.now()
-            };
-            folderMap.set(folderKey, folderNode);
-            loadedEntries.push(folderNode);
+          for (let i = 0; i < parts.length - 1; i++) {
+            const folderName = parts[i];
+            const folderKey = `${bucket.name}::${parentId || 'root'}::${folderName}`;
+            let folderNode = folderMap.get(folderKey);
+            if (!folderNode) {
+              folderNode = {
+                id: folderKey,
+                bucketId: bucket.name,
+                parentId,
+                type: 'folder',
+                name: folderName,
+                createdAt: Date.now()
+              };
+              folderMap.set(folderKey, folderNode);
+              loadedEntries.push(folderNode);
+            }
+            parentId = folderNode.id;
           }
-          parentId = folderNode.id;
-        }
 
-        if (item.type === 'file') {
-          const fileName = parts[parts.length - 1];
-          const { data: pub } = sb.storage.from(remoteBucket.name).getPublicUrl(item.path);
-          loadedEntries.push({
-            id: `${remoteBucket.name}::${item.path}`,
-            bucketId: remoteBucket.name,
-            parentId,
-            type: 'file',
-            name: fileName,
-            storagePath: item.path,
-            publicUrl: pub?.publicUrl || '',
-            size: item.size,
-            mimeType: item.mimeType,
-            createdAt: new Date(item.createdAt).getTime() || Date.now()
-          });
+          if (item.type === 'file') {
+            const fileName = parts[parts.length - 1];
+            const { data: pub } = sb.storage.from(bucket.name).getPublicUrl(item.path);
+            loadedEntries.push({
+              id: `${bucket.name}::${item.path}`,
+              bucketId: bucket.name,
+              parentId,
+              type: 'file',
+              name: fileName,
+              storagePath: item.path,
+              publicUrl: pub?.publicUrl || '',
+              size: item.size,
+              mimeType: item.mimeType,
+              createdAt: new Date(item.createdAt).getTime() || Date.now()
+            });
+          }
         }
+      } catch (error) {
+        toast(`Gagal memuat bucket ${bucket.name}: ${error.message || 'akses ditolak.'}`, 'error');
       }
     }
 
-    buckets = loadedBuckets.sort((a, b) => a.createdAt - b.createdAt);
     entries = loadedEntries;
-    if (!buckets.some((b) => b.id === activeBucket)) activeBucket = buckets[0]?.id ?? null;
     if (currentFolder && !entries.some((entry) => entry.id === currentFolder && entry.bucketId === activeBucket)) currentFolder = null;
   }
 
   async function seedIfEmpty() {
-    if (!sb || !INITIAL_BUCKETS.length) return;
-    const { data: existingBuckets } = await sb.storage.listBuckets();
-    const existingNames = new Set((existingBuckets || []).map((b) => b.name));
-
-    for (let i = 0; i < INITIAL_BUCKETS.length; i++) {
-      const item = INITIAL_BUCKETS[i];
-      if (!existingNames.has(item.name)) {
-        const { error } = await sb.storage.createBucket(item.name, { public: true });
-        if (error && !/already exists/i.test(error.message)) continue;
-        await writeBucketMeta(item.name, { createdAt: Date.now() + i });
-      }
-      if (Array.isArray(item.folders)) {
-        for (const folderName of item.folders) {
-          const markerBlob = new Blob([''], { type: 'text/plain' });
-          await sb.storage.from(item.name).upload(`${folderName}/${FOLDER_MARKER}`, markerBlob, { upsert: true });
+    if (!sb) return;
+    for (const bucket of INITIAL_BUCKETS) {
+      try {
+        const existing = await listAllObjectsRecursive(bucket.name);
+        for (const folderName of bucket.folders || []) {
+          if (existing.some((item) => item.type === 'folder' && item.path === folderName)) continue;
+          const { error } = await sb.storage.from(bucket.name).upload(`${folderName}/${FOLDER_MARKER}`, new Blob([''], { type: 'text/plain' }), { upsert: true });
+          if (error) throw error;
         }
+      } catch (error) {
+        toast(`Gagal menyiapkan folder ${bucket.name}: ${error.message || 'akses ditolak.'}`, 'error');
       }
     }
-    await refreshData();
+    // Bucket dibuat dan disediakan di Supabase; daftar awal berasal dari konfigurasi.
   }
 
   function render() {
@@ -390,7 +380,6 @@
   }
 
   function openCreateBucket() {
-    if (!sb) return toast('Konfigurasi Supabase belum lengkap.', 'error');
     showModal({
       title: 'Buat bucket baru',
       description: 'Gunakan nama unik dengan huruf kecil dan tanda hubung.',
@@ -406,9 +395,8 @@
           return;
         }
         try {
-          const { error: createError } = await sb.storage.createBucket(name, { public: true });
-          if (createError) throw createError;
-          await writeBucketMeta(name, { createdAt: Date.now() });
+          if (buckets.some((bucket) => bucket.name === name)) throw new Error('Bucket sudah tersedia.');
+          saveExtraBuckets([...readExtraBuckets(), name]);
           await refreshData();
           activeBucket = name;
           currentFolder = null;
@@ -471,10 +459,16 @@
       danger: true,
       onConfirm: async (close) => {
         try {
-          await sb.storage.emptyBucket(bucket.name);
-          const { error: delErr } = await sb.storage.deleteBucket(bucket.name);
-          if (delErr) throw delErr;
-          activeBucket = null;
+          const paths = entries.filter((entry) => entry.bucketId === bucket.id && entry.type === 'file').map((entry) => entry.storagePath);
+          paths.push(...entries.filter((entry) => entry.bucketId === bucket.id && entry.type === 'folder').map((entry) => buildStoragePath(entry.id, FOLDER_MARKER)));
+          if (paths.length) {
+            const { error } = await sb.storage.from(bucket.name).remove(paths);
+            if (error) throw error;
+          }
+          if (!INITIAL_BUCKETS.some((item) => item.name === bucket.name)) {
+            saveExtraBuckets(readExtraBuckets().filter((name) => name !== bucket.name));
+            activeBucket = INITIAL_BUCKETS[0]?.name || null;
+          }
           currentFolder = null;
           if (ui.search) ui.search.value = '';
           await refreshData();
@@ -508,7 +502,7 @@
             pathsToRemove.push(`${folderPrefix}/${FOLDER_MARKER}`);
             for (const child of nested) {
               if (child.type === 'file' && child.storagePath) pathsToRemove.push(child.storagePath);
-              if (child.type === 'folder') pathsToRemove.push(`${buildStoragePath(entry.parentId, `${entry.name}/${child.name}`)}/${FOLDER_MARKER}`);
+              if (child.type === 'folder') pathsToRemove.push(buildStoragePath(child.id, FOLDER_MARKER));
             }
           }
           if (pathsToRemove.length) {
@@ -564,9 +558,11 @@
   }
 
   function downloadEntry(entry) {
-    if (!entry?.publicUrl) return toast('Tautan file tidak ditemukan.', 'error');
+    if (!entry?.storagePath || !entry.bucketId) return toast('Tautan file tidak ditemukan.', 'error');
+    const { data } = sb.storage.from(entry.bucketId).getPublicUrl(entry.storagePath);
+    if (!data?.publicUrl) return toast('Tautan file tidak ditemukan.', 'error');
     const anchor = document.createElement('a');
-    anchor.href = entry.publicUrl;
+    anchor.href = data.publicUrl;
     anchor.download = entry.name;
     anchor.target = '_blank';
     anchor.rel = 'noopener noreferrer';
@@ -576,12 +572,14 @@
   }
 
   function previewEntry(entry) {
-    if (!entry?.publicUrl) return toast('Tautan file tidak ditemukan.', 'error');
+    if (!entry?.storagePath || !entry.bucketId) return toast('Tautan file tidak ditemukan.', 'error');
+    const { data } = sb.storage.from(entry.bucketId).getPublicUrl(entry.storagePath);
+    if (!data?.publicUrl) return toast('Tautan file tidak ditemukan.', 'error');
     let body;
     if (['jpg', 'jpeg'].includes(extension(entry.name))) {
-      body = `<div class="preview-body"><img class="preview-image" src="${escapeHtml(entry.publicUrl)}" alt="${escapeHtml(entry.name)}"></div>`;
+      body = `<div class="preview-body"><img class="preview-image" src="${escapeHtml(data.publicUrl)}" alt="${escapeHtml(entry.name)}"></div>`;
     } else if (extension(entry.name) === 'pdf') {
-      body = `<iframe class="preview-frame" src="${escapeHtml(entry.publicUrl)}" title="Pratinjau ${escapeHtml(entry.name)}"></iframe>`;
+      body = `<iframe class="preview-frame" src="${escapeHtml(data.publicUrl)}" title="Pratinjau ${escapeHtml(entry.name)}"></iframe>`;
     }
     showModal({
       title: entry.name,
@@ -687,6 +685,7 @@
     try {
       await refreshData();
       await seedIfEmpty();
+      await refreshData();
       render();
     } catch (error) {
       toast(error.message || 'Gagal memuat data dari Supabase.', 'error');
