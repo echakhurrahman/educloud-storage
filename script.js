@@ -7,6 +7,7 @@
   const ACCEPTED = new Set((CONFIG.allowedExtensions || ['pdf', 'docx', 'xlsx', 'jpg', 'jpeg']).map((ext) => String(ext).toLowerCase()));
   const INITIAL_BUCKETS = Array.isArray(CONFIG.defaultBuckets) ? CONFIG.defaultBuckets : [];
   const MAX_FILE_SIZE = CONFIG.maxFileSizeBytes || 100 * 1024 * 1024;
+  const BUCKET_META_FILE = '.bucket-meta.json';
   const FOLDER_MARKER = '.keep';
   const EXTRA_BUCKETS_KEY = 'bucket-storage-extra-buckets';
 
@@ -71,17 +72,23 @@
 
   function folderPath(folderId) {
     const parts = [];
-    let cursor = entries.find((entry) => entry.id === folderId);
+    let cursor = entries.find((entry) => entry.id === folderId && entry.type === 'folder');
+    const visited = new Set();
     while (cursor) {
+      if (visited.has(cursor.id)) break;
+      visited.add(cursor.id);
       parts.unshift(cursor.name);
-      cursor = cursor.parentId ? entries.find((entry) => entry.id === cursor.parentId) : null;
+      cursor = cursor.parentId
+        ? entries.find((entry) => entry.id === cursor.parentId && entry.bucketId === cursor.bucketId && entry.type === 'folder')
+        : null;
     }
     return parts;
   }
 
   function buildStoragePath(folderId, itemName) {
-    const parts = folderPath(folderId);
-    return parts.length ? `${parts.join('/')}/${itemName}` : itemName;
+    const parentPath = folderPath(folderId).join('/');
+    const cleanName = String(itemName || '').replace(/^\/+|\/+$/g, '');
+    return [parentPath, cleanName].filter(Boolean).join('/');
   }
 
   function escapeHtml(value) {
@@ -128,25 +135,50 @@
 
   async function listAllObjectsRecursive(bucketName, prefix = '') {
     const collected = [];
-    const { data, error } = await sb.storage.from(bucketName).list(prefix, {
-      limit: 1000,
-      sortBy: { column: 'name', order: 'asc' }
-    });
-    if (error) throw error;
+    const pageSize = 1000;
+    const listedItems = [];
 
-    for (const item of data || []) {
-      if (!item.name) continue;
+    // Storage API memaginasi hasil list; baca semua halaman di setiap level folder.
+    for (let offset = 0; ; offset += pageSize) {
+      const { data, error } = await sb.storage.from(bucketName).list(prefix, {
+        limit: pageSize,
+        offset,
+        sortBy: { column: 'name', order: 'asc' }
+      });
+      if (error) {
+        console.error('[EduCloud] Storage list failed', { bucket: bucketName, prefix, offset, error });
+        throw error;
+      }
+      const page = data || [];
+      console.log('[EduCloud] Storage list page', {
+        bucket: bucketName,
+        prefix: prefix || '(root)',
+        offset,
+        count: page.length,
+        items: page.map((item) => ({ name: item.name, isFolder: item.id == null && item.metadata == null }))
+      });
+      listedItems.push(...page);
+      if (page.length < pageSize) break;
+    }
+
+    const seenPaths = new Set();
+    for (const item of listedItems) {
+      if (!item?.name) continue;
       const fullPath = prefix ? `${prefix}/${item.name}` : item.name;
-      if (item.id === null && item.metadata === null) {
+      if (seenPaths.has(fullPath)) continue;
+      seenPaths.add(fullPath);
+
+      // Supabase represents directories with a null id and null metadata. Use loose
+      // null checks because SDK/API responses can omit either field on folder rows.
+      if (item.id == null && item.metadata == null) {
         collected.push({ name: item.name, path: fullPath, type: 'folder', size: 0 });
-        const nested = await listAllObjectsRecursive(bucketName, fullPath);
-        collected.push(...nested);
+        collected.push(...await listAllObjectsRecursive(bucketName, fullPath));
       } else if (item.name !== FOLDER_MARKER && item.name !== BUCKET_META_FILE) {
         collected.push({
           name: item.name,
           path: fullPath,
           type: 'file',
-          size: item.metadata?.size || 0,
+          size: Number(item.metadata?.size) || 0,
           mimeType: item.metadata?.mimetype || '',
           createdAt: item.created_at || item.updated_at || Date.now()
         });
@@ -167,22 +199,26 @@
 
     buckets = loadedBuckets.sort((a, b) => a.createdAt - b.createdAt);
     if (!buckets.some((bucket) => bucket.id === activeBucket)) activeBucket = buckets[0]?.id ?? null;
+
     for (const bucket of buckets) {
       try {
-        const items = await listAllObjectsRecursive(bucket.name, '');
+        const items = await listAllObjectsRecursive(bucket.id, '');
         const folderMap = new Map();
+
         for (const item of items) {
-          const parts = item.path.split('/');
+          const parts = item.path.split('/').filter(Boolean);
+          if (!parts.length) continue;
           let parentId = null;
 
+          // Buat semua induk lebih dahulu agar file dan folder bertingkat memiliki parentId valid.
           for (let i = 0; i < parts.length - 1; i++) {
             const folderName = parts[i];
-            const folderKey = `${bucket.name}::${parentId || 'root'}::${folderName}`;
+            const folderKey = `${bucket.id}::${parentId || 'root'}::${folderName}`;
             let folderNode = folderMap.get(folderKey);
             if (!folderNode) {
               folderNode = {
                 id: folderKey,
-                bucketId: bucket.name,
+                bucketId: bucket.id,
                 parentId,
                 type: 'folder',
                 name: folderName,
@@ -194,12 +230,27 @@
             parentId = folderNode.id;
           }
 
-          if (item.type === 'file') {
+          if (item.type === 'folder') {
+            const folderName = parts[parts.length - 1];
+            const folderKey = `${bucket.id}::${parentId || 'root'}::${folderName}`;
+            if (!folderMap.has(folderKey)) {
+              const folderNode = {
+                id: folderKey,
+                bucketId: bucket.id,
+                parentId,
+                type: 'folder',
+                name: folderName,
+                createdAt: Date.now()
+              };
+              folderMap.set(folderKey, folderNode);
+              loadedEntries.push(folderNode);
+            }
+          } else if (item.type === 'file') {
             const fileName = parts[parts.length - 1];
             const { data: pub } = sb.storage.from(bucket.name).getPublicUrl(item.path);
             loadedEntries.push({
-              id: `${bucket.name}::${item.path}`,
-              bucketId: bucket.name,
+              id: `${bucket.id}::${item.path}`,
+              bucketId: bucket.id,
               parentId,
               type: 'file',
               name: fileName,
@@ -216,7 +267,20 @@
       }
     }
 
-    entries = loadedEntries;
+    // Tetapkan hasil hanya setelah semua bucket selesai dibaca.
+    const uniqueEntries = new Map();
+    for (const entry of loadedEntries) {
+      const key = entry.type === 'folder'
+        ? `${entry.bucketId}::${entry.parentId || 'root'}::${entry.name}`
+        : `${entry.bucketId}::${entry.storagePath}`;
+      if (!uniqueEntries.has(key)) uniqueEntries.set(key, entry);
+    }
+    entries = [...uniqueEntries.values()];
+    console.log('[EduCloud] refreshData complete', {
+      activeBucket,
+      activeRootFolders: entries.filter((entry) => entry.bucketId === activeBucket && entry.type === 'folder' && !entry.parentId).map((entry) => entry.name),
+      entryCount: entries.length
+    });
     if (currentFolder && !entries.some((entry) => entry.id === currentFolder && entry.bucketId === activeBucket)) currentFolder = null;
   }
 
@@ -267,6 +331,11 @@
     const visible = searching
       ? entries.filter((entry) => entry.bucketId === activeBucket && entry.name.toLocaleLowerCase('id').includes(query))
       : directChildren(currentFolder);
+    console.log('[EduCloud] render', {
+      bucket: activeBucket,
+      folder: currentFolder ? folderPath(currentFolder).join('/') : '(root)',
+      visible: visible.map((entry) => ({ name: entry.name, type: entry.type, parentId: entry.parentId }))
+    });
     const ordered = visible.slice().sort((a, b) => a.type === b.type ? a.name.localeCompare(b.name, 'id') : a.type === 'folder' ? -1 : 1);
 
     if (ui.listTitle) ui.listTitle.textContent = searching ? 'Hasil pencarian' : currentFolder ? path[path.length - 1] : 'Isi bucket';
@@ -416,9 +485,11 @@
   function openNewFolder() {
     const bucket = currentBucket();
     if (!bucket || !sb) return;
+    const parentFolderId = currentFolder;
+    const parentPath = folderPath(parentFolderId).join('/');
     showModal({
       title: 'Buat folder baru',
-      description: `Folder akan dibuat di ${bucket.name}/${folderPath(currentFolder).join('/')}${currentFolder ? '/' : ''}`,
+      description: `Folder akan dibuat di ${bucket.name}/${parentPath}${parentPath ? '/' : ''}`,
       confirm: 'Buat folder',
       body: '<label class="form-label" for="folderName">Nama folder</label><input class="form-input" id="folderName" maxlength="80" placeholder="contoh: Data_Mahasiswa" autocomplete="off"><p class="form-hint">Folder dibuat di lokasi yang sedang dibuka.</p><p class="form-error" id="modalError"></p>',
       onConfirm: async (close) => {
@@ -431,11 +502,35 @@
           return;
         }
         try {
-          const targetPrefix = buildStoragePath(currentFolder, `${name}/${FOLDER_MARKER}`);
+          const targetFolderPath = buildStoragePath(parentFolderId, name);
+          const targetMarkerPath = `${targetFolderPath}/${FOLDER_MARKER}`;
+          console.log('[EduCloud] Creating folder marker', {
+            bucket: bucket.id,
+            parentFolderId,
+            parentPath,
+            folderPath: targetFolderPath,
+            markerPath: targetMarkerPath
+          });
           const markerBlob = new Blob([''], { type: 'text/plain' });
-          const { error: uploadError } = await sb.storage.from(bucket.name).upload(targetPrefix, markerBlob, { upsert: true });
+          const { data: uploadData, error: uploadError } = await sb.storage.from(bucket.id).upload(targetMarkerPath, markerBlob, { upsert: true });
+          console.log('[EduCloud] Folder marker upload result', { bucket: bucket.id, path: targetMarkerPath, data: uploadData, error: uploadError });
           if (uploadError) throw uploadError;
+
+          const verifyItems = await listAllObjectsRecursive(bucket.id, parentPath);
+          const verified = verifyItems.some((item) => item.type === 'folder' && item.path === targetFolderPath);
+          console.log('[EduCloud] Folder verification result', {
+            bucket: bucket.id,
+            path: targetFolderPath,
+            verified,
+            items: verifyItems.map((item) => ({ name: item.name, path: item.path, type: item.type }))
+          });
+          if (!verified) throw new Error(`Folder tersimpan tetapi belum ditemukan di Storage: ${bucket.id}/${targetFolderPath}`);
+
           await refreshData();
+          const expectedFolderId = `${bucket.id}::${parentFolderId || 'root'}::${name}`;
+          if (!entries.some((entry) => entry.id === expectedFolderId && entry.bucketId === bucket.id && entry.type === 'folder')) {
+            throw new Error(`Folder tersimpan di Supabase tetapi tidak masuk ke daftar aplikasi. Periksa log [EduCloud] untuk ${bucket.id}/${targetFolderPath}.`);
+          }
           close();
           render();
           toast(`Folder “${name}” berhasil dibuat.`);
@@ -498,8 +593,7 @@
           if (entry.type === 'file' && entry.storagePath) {
             pathsToRemove.push(entry.storagePath);
           } else if (entry.type === 'folder') {
-            const folderPrefix = buildStoragePath(currentFolder, entry.name);
-            pathsToRemove.push(`${folderPrefix}/${FOLDER_MARKER}`);
+            pathsToRemove.push(buildStoragePath(entry.id, FOLDER_MARKER));
             for (const child of nested) {
               if (child.type === 'file' && child.storagePath) pathsToRemove.push(child.storagePath);
               if (child.type === 'folder') pathsToRemove.push(buildStoragePath(child.id, FOLDER_MARKER));
