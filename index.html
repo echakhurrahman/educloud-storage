@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0f766e">
+  <meta name="description" content="Simulasi cloud bucket storage Universitas Pamulang">
+  <title>Bucket Storage — Universitas Pamulang</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="#" aria-label="Bucket Storage beranda">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5v-9Z"/><path d="m4.5 7.8 7.5 4.3 7.5-4.3M12 12.2V21"/></svg></span>
+        <span><b>Bucket Storage</b><small>UNIVERSITAS PAMULANG</small></span>
+      </a>
+      <div class="side-label">PENYIMPANAN</div>
+      <button class="primary-btn create-bucket" id="createBucketBtn"><span>＋</span> Buat bucket</button>
+      <nav id="bucketList" class="bucket-list" aria-label="Daftar bucket"></nav>
+      <div class="sidebar-foot">
+        <div class="storage-heading"><span class="tiny-cloud">☁</span> Ringkasan penyimpanan</div>
+        <div class="storage-total" id="storageTotal">0 B</div>
+        <div class="storage-caption" id="storageCaption">terpakai di 0 bucket</div>
+        <div class="storage-track"><span id="storageBar"></span></div>
+        <div class="storage-hint">Penyimpanan lokal browser</div>
+      </div>
+    </aside>
+    <main class="main-panel">
+      <header class="topbar">
+        <div class="breadcrumbs" id="breadcrumbs"></div>
+        <div class="top-actions">
+          <label class="search-box"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.8"/><path d="m16 16 4.5 4.5"/></svg><input id="searchInput" type="search" placeholder="Cari nama..." autocomplete="off"><kbd>/</kbd></label>
+          <button class="secondary-btn" id="newFolderBtn"><span>＋</span><span class="btn-label">Folder baru</span></button>
+          <button class="primary-btn upload-btn" id="uploadBtn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 14v5h14v-5"/></svg><span>Unggah file</span></button>
+          <button class="delete-bucket-btn" id="deleteBucketBtn">Hapus bucket</button>
+        </div>
+      </header>
+      <section class="workspace">
+        <div class="welcome-row"><div><div class="eyebrow"><span class="live-dot"></span> CLOUD STORAGE <span class="eyebrow-divider">/</span> <span id="currentBucketLabel">BUCKET</span></div><h1 id="pageTitle">Bucket Storage</h1><p class="page-subtitle" id="pageSubtitle">Kelola file dan folder akademik Anda dengan mudah.</p></div><div class="bucket-chip"><span class="chip-dot"></span><span id="bucketStatus">Bucket aktif</span></div></div>
+        <div class="drop-zone" id="dropZone" tabindex="0" role="button" aria-label="Seret file untuk mengunggah"><div class="drop-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3m0 0L7.5 7.5M12 3l4.5 4.5"/><path d="M5 14v5h14v-5"/></svg></div><div class="drop-copy"><strong>Seret file ke sini untuk mengunggah</strong><span id="dropPath">Pilih atau seret dokumen ke bucket Anda</span></div><button class="browse-btn" id="browseBtn">Pilih file <span>↗</span></button><input id="fileInput" type="file" accept=".pdf,.docx,.xlsx,.jpg,.jpeg" multiple hidden></div>
+        <div class="content-heading"><div><h2 id="listTitle">Isi bucket</h2><span id="itemCount" class="item-count">0 item</span></div><div class="view-control" aria-label="Tampilan daftar"><button class="view-btn selected" title="Tampilan daftar" aria-label="Tampilan daftar"><svg viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01"/></svg></button></div></div>
+        <div id="fileArea" class="file-area"></div>
+        <footer class="main-footer"><span><span class="secure-icon">◈</span> Data tersimpan aman di browser Anda</span><span>Cloud Storage <b>•</b> Universitas Pamulang</span></footer>
+      </section>
+    </main>
+  </div>
+  <div id="modalRoot"></div>
+  <div id="toastRegion" class="toast-region" aria-live="polite"></div>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="config.js"></script>
+  <script src="script.js"></script>
+</body>
+</html>
